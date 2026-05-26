@@ -1,0 +1,610 @@
+<!DOCTYPE html>
+<html lang="nl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Zonneplan — P1 Eventtabel</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.development.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.development.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.2/babel.min.js"></script>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+const { useState } = React;
+
+
+// ─── MODEL ────────────────────────────────────────────────────────────────────
+// nr = visueel nummer voor vertakkingen. grp = groepslabel voor inspring.
+// pad: alleen "groen" en "rood" blijven voor testuitkomsten.
+const MODEL = [
+  {
+    main: "PRODUCTIE", kleur: "#38bdf8", locs: "WeFabricate",  // lichtblauw
+    subs: [
+      { nr:"1",   sub:"GEASSEMBLEERD",          moment:"created_at_dtime",                   type:"FYSIEK",             loc:"WeFabricate — assemblage" },
+      { nr:"2",   sub:"TEST_GESTART",           begin:"test_start_at",       eind:null,                   type:"FYSIEK",             loc:"WeFabricate — testkast" },
+      { nr:"2.1", sub:"TEST_POSITIEF_AFGEROND", begin:"test_start_at",       eind:"test_positive_at",     type:"ADMINISTRATIEF",     loc:"WeFabricate — testkast",  pad:"groen" },
+      { nr:"2.2", sub:"TEST_NEGATIEF_AFGEROND", begin:"test_start_at",       eind:"test_negative_at",     type:"ADMINISTRATIEF",     loc:"WeFabricate — testkast",  pad:"rood" },
+    ],
+  },
+  {
+    main: "VOORRAAD", kleur: "#0ea5e9", locs: "WeFabricate",  // blauw
+    subs: [
+      { nr:"1",   sub:"AFGEKEURD_OP_VOORRAAD",  begin:"test_negative_at",       eind:"afgekeurd_geboekt_at",    type:"ADMINISTRATIEF", loc:"WeFabricate — afkeuradministratie" },
+      { nr:"2",   sub:"OP_VOORRAAD",            begin:"test_positive_at",       eind:"packed_at",               type:"ADMINISTRATIEF", loc:"WeFabricate — magazijn",           noot:"Instroom via productie (nieuwe meter)" },
+      { nr:"3",   sub:"RETOUR_OP_VOORRAAD",     begin:"beschikbaar_voorraad_at",eind:"packed_at",               type:"ADMINISTRATIEF", loc:"WeFabricate — magazijn",           noot:"Instroom via retour of uitzondering (hergebruik). beschikbaar_voorraad_at = eindtimestamp van TERUG_NAAR_VOORRAAD of DEFECT_ONTERECHT" },
+    ],
+  },
+  {
+    main: "VERZOEK_TOT_VERZENDING", kleur: "#6366f1", locs: "WeFabricate",  // indigo
+    subs: [
+      { nr:"1",   sub:"VERZENDOPDRACHT_AANGEMAAKT", begin:"created_at",      eind:"scheduled_at",         type:"INFORMATIE_TRIGGER", loc:"WeFabricate — systeem" },
+      { nr:"2",   sub:"GEREED_VOOR_VERZENDING",          begin:"scheduled_at",    eind:"packed_at",            type:"INFORMATIE_TRIGGER", loc:"WeFabricate — planning" },
+    ],
+  },
+  {
+    main: "VERZENDING", kleur: "#16a34a", locs: "WeFabricate → Vervoerder → Klant",  // groen
+    subs: [
+      { nr:"1",   sub:"ZENDING_VERPAKT",          begin:"packed_at",           eind:"carrier_pickup_at",                        type:"FYSIEK",         loc:"WeFabricate — verpakking" },
+      { nr:"2",   sub:"OPGEHAALD_VERVOERDER",     begin:"carrier_pickup_at",   eind:"start_delivery_at",                        type:"FYSIEK",         loc:"WeFabricate — laaddok" },
+      { nr:"3",   sub:"ONDERWEG_NAAR_KLANT",      begin:"start_delivery_at",   eind:"fulfilled_at OF retour_bezorgd_zonneplan", type:"ADMINISTRATIEF", loc:"Vervoerder — netwerk" },
+      { nr:"3.1", sub:"AANGEBODEN_PAKKETPUNT",    begin:"start_delivery_at",   eind:"pickup_delivered_at",                      type:"ADMINISTRATIEF", loc:"Pakketpunt — lokaal" },
+      { nr:"3.2", sub:"OPGEHAALD_PAKKETPUNT",     begin:"pickup_delivered_at", eind:"fulfilled_at",                             type:"FYSIEK",         loc:"Pakketpunt — lokaal" },
+      { nr:"3.3", sub:"NIET_BEZORGD/OPGEHAALD",  begin:"retour_aangekondigd", eind:"retour_bezorgd_zonneplan",                 type:"ADMINISTRATIEF", loc:"Vervoerder — depot / Zonneplan" },
+    ],
+  },
+  {
+    main: "ACTIVATIE", kleur: "#f59e0b", locs: "Klant",  // amber
+    subs: [
+      { nr:"1",   sub:"WACHT_OP_ACTIVATIE",    begin:"fulfilled_at",                      eind:"MAX(first_online_at, check_in_at)", type:"ADMINISTRATIEF", loc:"Klant thuis — meterkast" },
+      { nr:"2",   sub:"GEACTIVEERD_BIJ_KLANT", moment:"MAX(first_online_at, check_in_at)",   type:"FYSIEK",         loc:"Klant thuis — meterkast / Pulse" },
+    ],
+  },
+  {
+    main: "VERZOEK_TOT_RETOUR", kleur: "#f97316", locs: "Zonneplan → Klant",  // oranje
+    subs: [
+      { nr:"1",   sub:"VERZOEK_TOT_RETOURENVELOP",   begin:"end_contract",                eind:"return_envelope_sent_at",     type:"INFORMATIE_TRIGGER", loc:"Systeem Zonneplan — CRM" },
+      { nr:"2",   sub:"RETOURENVELOP_VERSTUURD",      begin:"return_envelope_sent_at",     eind:"return_envelope_received_at", type:"FYSIEK",             loc:"Vervoerder — netwerk" },
+      { nr:"3",   sub:"RETOUR_AANGEMELD_DOOR_KLANT",  begin:"return_envelope_received_at", eind:"retour_aangemeld_at",         type:"INFORMATIE_TRIGGER", loc:"Klant — retourportaal" },
+    ],
+  },
+  {
+    main: "RETOUR", kleur: "#dc2626", locs: "Klant → Vervoerder → Zonneplan",  // rood-warm
+    subs: [
+      { nr:"1",   sub:"RETOUR_ONDERWEG",                    begin:"retour_aangemeld_at",               eind:"retour_delivered_at OF retour_afzender_at",           type:"FYSIEK",         loc:"Vervoerder — netwerk" },
+      { nr:"1.1", sub:"RETOUR_DIRECT_BEZORGD",               begin:"retour_aangemeld_at",               eind:"retour_delivered_at",                                 type:"FYSIEK",         loc:"Zonneplan HQ — direct" },
+      { nr:"1.2", sub:"RETOUR_AANGEBODEN_PAKKETPUNT",        begin:"retour_aangemeld_at",               eind:"retour_pickup_delivered_at",                          type:"FYSIEK",         loc:"Pakketpunt — lokaal" },
+      { nr:"1.3", sub:"RETOUR_OPGEHAALD_PAKKETPUNT",         begin:"retour_pickup_delivered_at",        eind:"retour_delivered_at",                                 type:"FYSIEK",         loc:"Pakketpunt — lokaal" },
+      { nr:"1.4", sub:"RETOUR_NIET_BEZORGD/OPGEHAALD",       begin:"retour_aangemeld_at",               eind:"retour_afzender_at",                                  type:"ADMINISTRATIEF", loc:"Vervoerder — depot / Klant" },
+      { nr:"2",   sub:"RETOUR_ONTVANGEN",                    begin:"retour_delivered_at",               eind:"start_retour_test_at",                                type:"FYSIEK",         loc:"Zonneplan HQ — testkast (Sift)" },
+      { nr:"3",   sub:"WACHT_OP_TEST",                       begin:"start_retour_test_at",              eind:"test_completed_at",                                   type:"FYSIEK",         loc:"Zonneplan HQ — testkast (Sift)" },
+      { nr:"3.1", sub:"TERUG_NAAR_VOORRAAD",                 begin:"test_completed_at",                 eind:"beschikbaar_voorraad_at",                             type:"ADMINISTRATIEF", loc:"WeFabricate — magazijn",          pad:"groen" },
+      { nr:"3.2", sub:"BEVESTIGD_DEFECT",                    begin:"test_completed_at",                 eind:"afgekeurd_geboekt_at",                                        type:"ADMINISTRATIEF", loc:"CRM — administratieve afboeking", pad:"rood" },
+      { nr:"4",   sub:"RETOUR_KWIJT",                        moment:"lost_at",                                                   type:"ADMINISTRATIEF", loc:"Onbekend" },
+    ],
+  },
+  {
+    main: "UITZONDERING", kleur: "#7c3aed", locs: "",  // paars — afwijkende stroom
+    subs: [
+      { nr:"1",   sub:"VERMEEND_DEFECT_VOLGENS_KLANT",       begin:"defect_reported_at",                eind:"replacement_shipped_at",                              type:"INFORMATIE_TRIGGER", loc:"Klantenservice — CRM ticket" },
+      { nr:"2",   sub:"VERVANGING_VERZONDEN",                begin:"replacement_shipped_at",            eind:"replacement_delivered_at OF replacement_retour_at",   type:"FYSIEK",         loc:"WeFabricate / Vervoerder" },
+      { nr:"2.1", sub:"VERVANGING_DIRECT_BEZORGD",           begin:"replacement_shipped_at",            eind:"replacement_delivered_at",                            type:"FYSIEK",         loc:"Klant thuis — direct" },
+      { nr:"2.2", sub:"VERVANGING_AANGEBODEN_PAKKETPUNT",    begin:"replacement_shipped_at",            eind:"replacement_pickup_delivered_at",                     type:"FYSIEK",         loc:"Pakketpunt — lokaal" },
+      { nr:"2.3", sub:"VERVANGING_OPGEHAALD_PAKKETPUNT",     begin:"replacement_pickup_delivered_at",   eind:"replacement_delivered_at",                            type:"FYSIEK",         loc:"Pakketpunt — lokaal" },
+      { nr:"2.4", sub:"VERVANGING_NIET_BEZORGD/OPGEHAALD",   begin:"replacement_shipped_at",            eind:"replacement_retour_at",                               type:"ADMINISTRATIEF", loc:"Vervoerder — depot" },
+      { nr:"3",   sub:"DEFECT_VERZOEK_TOT_RETOURENVELOP",    begin:"defect_requested_at",               eind:"return_envelope_sent_at",                              type:"INFORMATIE_TRIGGER", loc:"Klantenservice — CRM" },
+      { nr:"4",   sub:"DEFECT_RETOURENVELOP_VERSTUURD",      begin:"return_envelope_sent_at",           eind:"return_envelope_received_at",                          type:"FYSIEK",             loc:"Vervoerder — netwerk" },
+      { nr:"5",   sub:"DEFECT_RETOUR_AANGEMELD_DOOR_KLANT",  begin:"return_envelope_received_at",       eind:"defect_retour_aangemeld_at",                           type:"INFORMATIE_TRIGGER", loc:"Klant — retourportaal" },
+      { nr:"6",   sub:"DEFECT_RETOUR_ONDERWEG",              begin:"defect_retour_aangemeld_at",        eind:"defect_retour_delivered_at OF defect_retour_afzender_at", type:"FYSIEK",           loc:"Vervoerder — netwerk" },
+      { nr:"6.1", sub:"DEFECT_RETOUR_DIRECT_BEZORGD",        begin:"defect_retour_aangemeld_at",        eind:"defect_retour_delivered_at",                           type:"FYSIEK",             loc:"Zonneplan HQ — direct" },
+      { nr:"6.2", sub:"DEFECT_RETOUR_AANGEBODEN_PAKKETPUNT", begin:"defect_retour_aangemeld_at",        eind:"defect_retour_pickup_delivered_at",                    type:"FYSIEK",             loc:"Pakketpunt — lokaal" },
+      { nr:"6.3", sub:"DEFECT_RETOUR_OPGEHAALD_PAKKETPUNT",  begin:"defect_retour_pickup_delivered_at", eind:"defect_retour_delivered_at",                           type:"FYSIEK",             loc:"Pakketpunt — lokaal" },
+      { nr:"6.4", sub:"DEFECT_RETOUR_NIET_BEZORGD/OPGEHAALD",begin:"defect_retour_aangemeld_at",        eind:"defect_retour_afzender_at",                            type:"ADMINISTRATIEF",     loc:"Vervoerder — depot / Klant" },
+      { nr:"7",   sub:"DEFECT_RETOUR_ONTVANGEN",             begin:"defect_retour_delivered_at",        eind:null,                                                   type:"FYSIEK",             loc:"Zonneplan HQ — testkast (Sift)" },
+      { nr:"7.1", sub:"DEFECT_ONTERECHT",                    begin:"defect_retour_delivered_at",        eind:"beschikbaar_voorraad_at",                              type:"ADMINISTRATIEF",     loc:"Sift — terug naar voorraad",    pad:"groen" },
+      { nr:"7.2", sub:"DEFECT_BEVESTIGD",                    begin:"defect_retour_delivered_at",        eind:"afgekeurd_geboekt_at",                             type:"ADMINISTRATIEF",     loc:"Sift — afboeking",              pad:"rood" },
+      { nr:"8",   sub:"STATUS_LOST_HERSTELD",                begin:"lost_at",                           eind:"retour_herstart_at",                                   type:"ADMINISTRATIEF",     loc:"Systeem Zonneplan — handmatig" },
+    ],
+  },
+];
+
+// ─── DASHBOARDLOGICA ──────────────────────────────────────────────────────────
+const LOGICA = {
+  "GEASSEMBLEERD":                "created_at_dtime aanwezig = assemblage afgerond\nBegin en einde vallen samen op milliseconde-niveau\nLet op: created_at_dtime uit WeFabricate assemblietabel — NIET de created_at uit de zendingsdatabase (andere bron, ander proces)",
+  "TEST_GESTART":                 "test_start_at aanwezig = meter in testkast\nUitkomst bepaalt vervolgpad: 2.1 (positief) of 2.2 (negatief)",
+  "TEST_POSITIEF_AFGEROND":       "test_positive_at aanwezig = eindproduct bruikbaar, meter gaat naar voorraad",
+  "TEST_NEGATIEF_AFGEROND":       "test_negative_at aanwezig = eindproduct niet bruikbaar, meter blijft apart",
+  "AFGEKEURD_OP_VOORRAAD":          "test_negative_at aanwezig + afgekeurd_geboekt_at null = afgekeurd, wacht op administratieve bijboeking\nafgekeurd_geboekt_at aanwezig = defect bijgeboekt in systeem\nNiet afboeken maar bijboeken als defect — Guido expliciet",
+  "OP_VOORRAAD":                    "Instroom via productie — begintimestamp = test_positive_at\ntest_positive_at aanwezig + packed_at null = nieuwe meter op voorraad, wacht op verzendopdracht\npacked_at aanwezig = meter verlaat voorraad",
+  "RETOUR_OP_VOORRAAD":             "Instroom via retour of uitzondering — begintimestamp = beschikbaar_voorraad_at\nbeschikbaar_voorraad_at = eindtimestamp van TERUG_NAAR_VOORRAAD (retour) of DEFECT_ONTERECHT (uitzondering)\nbeschikbaar_voorraad_at aanwezig + packed_at null = gerefurbished meter op voorraad, wacht op verzendopdracht\npacked_at aanwezig = meter verlaat voorraad voor hergebruik",
+  "VERZENDOPDRACHT_AANGEMAAKT":   "created_at aanwezig + scheduled_at null = opdracht aangemaakt, nog niet ingepland\ncreated_at + scheduled_at aanwezig = ingepland voor verzending",
+  "GEREED_VOOR_VERZENDING":         "scheduled_at aanwezig + packed_at null = gereed voor verzending, wacht op inpakken\nOp dagniveau vallen scheduled_at en packed_at vrijwel altijd samen — als dat niet zo is, is dit een signalering\nscheduled_at verlopen + packed_at null = alarm: zending niet op tijd verpakt",
+  "ZENDING_VERPAKT":              "packed_at aanwezig + carrier_pickup_at null = verpakt, wacht op ophaling door vervoerder",
+  "OPGEHAALD_VERVOERDER":         "carrier_pickup_at aanwezig + start_delivery_at null = opgehaald maar nog niet ingescand",
+  "ONDERWEG_NAAR_KLANT":          "start_delivery_at aanwezig + eindtimestamp null = onderweg\nEindtimestamp = fulfilled_at OF retour_bezorgd_zonneplan — wat als eerste bereikt is\nfulfilled_at null + >3 dgn = vastgelopen, actie vereist",
+  "AANGEBODEN_PAKKETPUNT":        "start_delivery_at aanwezig + pickup_delivered_at null = aangeboden, wacht op afhaling klant",
+  "OPGEHAALD_PAKKETPUNT":         "pickup_delivered_at aanwezig + fulfilled_at aanwezig = klant heeft opgehaald",
+  "NIET_BEZORGD/OPGEHAALD":       "retour_aangekondigd aanwezig = zending niet bezorgd of niet opgehaald, retour in gang gezet\nretour_bezorgd_zonneplan aanwezig = fysiek terugontvangen bij Zonneplan",
+  "WACHT_OP_ACTIVATIE":           "fulfilled_at aanwezig + MAX(first_online_at, check_in_at) null = bezorgd, nog niet actief\n<48u = normaal\n>48u = aandacht\n>7 dgn = waarschijnlijk niet ontvangen of defect",
+  "GEACTIVEERD_BIJ_KLANT":        "MAX(first_online_at, check_in_at) aanwezig = meter volledig geactiveerd bij klant\nBegin- en eindtimestamp zijn gelijk — eindstatus vergelijkbaar met GEASSEMBLEERD\nBeide volgorden zijn geldig: eerst inpluggen dan inchecken, of andersom",
+  "VERZOEK_TOT_RETOURENVELOP":    "end_contract aanwezig + return_envelope_sent_at null = contract verlopen, envelop nog niet verstuurd — alarm\nreturn_envelope_sent_at aanwezig = envelop verstuurd naar klant",
+  "RETOURENVELOP_VERSTUURD":      "return_envelope_sent_at aanwezig + return_envelope_received_at null = envelop onderweg naar klant\nreturn_envelope_received_at aanwezig = envelop ontvangen bij klant",
+  "RETOUR_AANGEMELD_DOOR_KLANT":  "return_envelope_received_at aanwezig + retour_aangemeld_at null = klant heeft envelop maar nog geen retour aangemeld\nretour_aangemeld_at aanwezig = klant heeft retour aangemeld bij vervoerder",
+  "RETOUR_ONDERWEG":              "retour_aangemeld_at aanwezig + retour_delivered_at null = retour onderweg\n>14 dgn geen update = klant heeft waarschijnlijk niet verzonden",
+  "RETOUR_DIRECT_BEZORGD":        "Pad 1.1 — retour direct bezorgd bij Zonneplan HQ",
+  "RETOUR_VIA_PAKKETPUNT":        "Pad 1.2 — retour via pakketpunt, klant heeft ingeleverd bij punt",
+  "RETOUR_NIET_OPGEHAALD":        "Pad 1.3 — retour niet opgehaald of mislukt, ligt bij depot vervoerder",
+  "RETOUR_ONTVANGEN":             "retour_delivered_at aanwezig + start_retour_test_at null = ontvangen, wacht op test",
+  "WACHT_OP_TEST":                "start_retour_test_at aanwezig + test_completed_at null = in wachtrij voor testkast\nGeeft inzicht in hoeveel modules wachten om getest te worden",
+  "TERUG_NAAR_VOORRAAD":          "test_completed_at aanwezig + testresultaat groen = meter bruikbaar\nbeschikbaar_voorraad_at aanwezig = retourlus gesloten, meter instroomt via RETOUR_OP_VOORRAAD in VOORRAAD",
+  "BEVESTIGD_DEFECT":             "afgekeurd_geboekt_at aanwezig = financiële afboeking verwerkt",
+  "RETOUR_KWIJT":                 "Begin- en eindtimestamp zijn beide lost_at — eindstatus\nKan vanuit elke voorgaande status worden gezet — handmatige registratie",
+  "VERMEEND_DEFECT_VOLGENS_KLANT":"defect_reported_at aanwezig + replacement_shipped_at null = ticket open, geen vervanging\nreplacement_shipped_at aanwezig = vervanging onderweg",
+  "VERVANGING_VERZONDEN":          "replacement_shipped_at aanwezig + replacement_delivered_at null = vervanging onderweg\nreplacement_delivered_at aanwezig = vervanging bezorgd — telt mee in herhaalzending-KPI",
+  "DEFECT_VERZOEK_TOT_RETOURENVELOP":  "defect_requested_at aanwezig + return_envelope_sent_at null = retour aangevraagd, envelop nog niet verstuurd\nreturn_envelope_sent_at aanwezig = retourenvelop onderweg naar klant",
+  "DEFECT_RETOURENVELOP_VERSTUURD":    "return_envelope_sent_at aanwezig + return_envelope_received_at null = envelop onderweg\nreturn_envelope_received_at aanwezig = envelop ontvangen bij klant",
+  "DEFECT_RETOUR_AANGEMELD_DOOR_KLANT":"return_envelope_received_at aanwezig + defect_retour_aangemeld_at null = klant heeft envelop maar nog geen retour aangemeld\ndefect_retour_aangemeld_at aanwezig = klant heeft retour aangemeld bij vervoerder",
+  "DEFECT_RETOUR_ONDERWEG":        "defect_retour_aangemeld_at aanwezig + defect_retour_delivered_at null = defecte meter onderweg",
+  "DEFECT_RETOUR_ONTVANGEN":       "defect_retour_delivered_at aanwezig = ontvangen bij Zonneplan\nUitkomst bepaalt vervolgpad: 5.1 (onterecht) of 5.2 (bevestigd)",
+  "DEFECT_ONTERECHT":              "afgekeurd_geboekt_at aanwezig + testresultaat groen = klantenmelding klopte niet\nbeschikbaar_voorraad_at aanwezig = meter instroomt via RETOUR_OP_VOORRAAD in VOORRAAD",
+  "DEFECT_BEVESTIGD":              "afgekeurd_geboekt_at aanwezig + testresultaat rood = bevestigd defect, module afgeboekt",
+  "STATUS_LOST_HERSTELD":          "lost_at aanwezig + return_requested opnieuw actief = meter alsnog teruggevonden, retourstroom hervat",
+};
+
+// ─── TYPE CONFIG ──────────────────────────────────────────────────────────────
+const TYPE_CFG = {
+  "FYSIEK":             { bg:"#f0fdf4", txt:"#166534" },
+  "ADMINISTRATIEF":     { bg:"#eff6ff", txt:"#1e40af" },
+  "INFORMATIE_TRIGGER": { bg:"#faf5ff", txt:"#5b21b6" },
+};
+
+// Alleen groen/rood voor testuitkomsten
+const PAD_CFG = {
+  "groen": { bg:"#f0fdf4", txt:"#166534", border:"#86efac" },
+  "rood":  { bg:"#fef2f2", txt:"#991b1b", border:"#fca5a5" },
+};
+
+// ─── TIMESTAMP METADATA ──────────────────────────────────────────────────────
+// status: "g" = beschikbaar (groen), "o" = beschikbaar maar indirect (oranje), "r" = niet beschikbaar (rood)
+const TS_META = {
+  "created_at_dtime":             { status:"g", bron:"WEFABRICATE_ASSEMBLIES" },
+  "test_start_at":                { status:"o", bron:"Sift" },
+  "test_positive_at":             { status:"o", bron:"Sift" },
+  "test_negative_at":             { status:"o", bron:"Sift" },
+  "packed_at":                    { status:"g", bron:"WEFABRICATE_ASSEMBLIES" },
+  "created_at":                   { status:"g", bron:"PARCEL_SHIPMENTS" },
+  "scheduled_at":                 { status:"g", bron:"PARCEL_SHIPMENTS" },
+  "carrier_pickup_at":            { status:"o", bron:"Vervoerder data" },
+  "start_delivery_at":            { status:"o", bron:"Vervoerder data" },
+  "fulfilled_at":                 { status:"g", bron:"PARCEL_SHIPMENTS" },
+  "pickup_delivered_at":          { status:"o", bron:"Vervoerder data" },
+  "retour_aangekondigd":          { status:"g", bron:"CRM (vervoerder data)" },
+  "retour_bezorgd_zonneplan":     { status:"g", bron:"CRM (vervoerder data)" },
+  "MAX(first_online_at, check_in_at)": { status:"o", bron:"Pulse / Zonneplan app" },
+  "end_contract":                 { status:"g", bron:"CRM" },
+  "return_envelope_sent_at":      { status:"r", bron:null },
+  "retour_aangemeld_at":          { status:"o", bron:"Vervoerder data" },
+  "replacement_shipped_at":       { status:"r", bron:null },
+  "replacement_delivered_at":     { status:"r", bron:null },
+  "defect_requested_at":          { status:"r", bron:null },
+  "defect_retour_aangemeld_at":   { status:"o", bron:"Vervoerder data" },
+  "defect_retour_delivered_at":   { status:"o", bron:"Vervoerder data" },
+  "afgekeurd_geboekt_at":     { status:"o", bron:"Sift / WeFabricate" },
+  "beschikbaar_voorraad_at":      { status:"r", bron:null },
+};
+
+const TS_DOT = { g:"#16a34a", o:"#f59e0b", r:"#ef4444" };
+const TS_LABEL = { g:"Beschikbaar", o:"Beschikbaar (indirect)", r:"Niet beschikbaar" };
+
+function TagWithDot({ ts }) {
+  const meta = TS_META[ts];
+  const [hov, setHov] = useState(false);
+  if (!ts) return <span style={{ color:"#94a3b8", fontSize:10 }}>—</span>;
+  const dotColor = meta ? TS_DOT[meta.status] : "#94a3b8";
+  return (
+    <span style={{ display:"inline-flex", alignItems:"center", gap:4, position:"relative" }}>
+      <code style={{ background:"#f1f5f9", color:"#0f172a", borderRadius:5, padding:"1px 6px", fontSize:10, fontFamily:"monospace" }}>{ts}</code>
+      {meta && (
+        <span
+          onMouseEnter={() => setHov(true)}
+          onMouseLeave={() => setHov(false)}
+          style={{ width:7, height:7, borderRadius:"50%", background:dotColor, flexShrink:0, cursor:"default", display:"inline-block" }}
+        />
+      )}
+      {hov && meta && (
+        <span style={{
+          position:"absolute", left:"100%", top:"50%", transform:"translateY(-50%)",
+          marginLeft:8, background:"#1e293b", color:"#f8fafc", fontSize:10, borderRadius:7,
+          padding:"5px 9px", whiteSpace:"nowrap", zIndex:99, pointerEvents:"none",
+          boxShadow:"0 2px 8px rgba(0,0,0,.18)", lineHeight:1.6,
+        }}>
+          <span style={{ color: dotColor, fontWeight:700 }}>{TS_LABEL[meta.status]}</span>
+          {meta.bron && <><br /><span style={{ color:"#94a3b8" }}>{meta.bron}</span></>}
+        </span>
+      )}
+    </span>
+  );
+}
+const VOORBEELD_ROWS = [
+  { main:"PRODUCTIE",             sub:"GEASSEMBLEERD",                 ts:"2026-04-01 06:45", loc:"WeFabricate — assemblage" },
+  { main:"PRODUCTIE",             sub:"TEST_GESTART",                  ts:"2026-04-01 07:00", loc:"WeFabricate — testkast" },
+  { main:"PRODUCTIE",             sub:"TEST_POSITIEF_AFGEROND",        ts:"2026-04-01 07:28", loc:"WeFabricate — testkast" },
+  { main:"VOORRAAD",              sub:"OP_VOORRAAD",                   ts:"2026-04-01 07:28", loc:"WeFabricate — magazijn" },
+  { main:"VERZOEK_TOT_VERZENDING",sub:"VERZENDOPDRACHT_AANGEMAAKT",    ts:"2026-04-01 08:30", loc:"WeFabricate — systeem" },
+  { main:"VERZOEK_TOT_VERZENDING",sub:"ZENDING_INGEPLAND",             ts:"2026-04-01 09:00", loc:"WeFabricate — planning" },
+  { main:"VERZENDING",            sub:"ZENDING_VERPAKT",               ts:"2026-04-01 17:00", loc:"WeFabricate — verpakking" },
+  { main:"VERZENDING",            sub:"OPGEHAALD_VERVOERDER",          ts:"2026-04-02 09:00", loc:"WeFabricate — laaddok" },
+  { main:"VERZENDING",            sub:"ONDERWEG_NAAR_KLANT",           ts:"2026-04-02 10:00", loc:"Vervoerder — netwerk" },
+  { main:"ACTIVATIE",             sub:"WACHT_OP_ACTIVATIE",            ts:"2026-04-04 11:12", loc:"Klant thuis — meterkast" },
+  { main:"ACTIVATIE",             sub:"METER_ACTIEF",                  ts:"2026-04-04 16:20", loc:"Klant thuis — meterkast / Pulse" },
+  { main:"VERZOEK_TOT_RETOUR",    sub:"RETOURENVELOP_VERSTUURD",       ts:"2026-06-15 08:00", loc:"Systeem Zonneplan — CRM" },
+  { main:"VERZOEK_TOT_RETOUR",    sub:"RETOUR_AANGEMELD_DOOR_KLANT",   ts:"2026-06-16 14:00", loc:"Klant — retourportaal" },
+  { main:"RETOUR",                sub:"RETOUR_ONDERWEG",               ts:"2026-06-17 13:30", loc:"Vervoerder — netwerk" },
+  { main:"RETOUR",                sub:"RETOUR_ONTVANGEN",              ts:"2026-06-19 10:05", loc:"Zonneplan HQ — testkast (Sift)" },
+  { main:"RETOUR",                sub:"TERUG_NAAR_VOORRAAD",           ts:"2026-06-19 11:30", loc:"WeFabricate — magazijn" },
+];
+
+// ─── STELREGELS ───────────────────────────────────────────────────────────────
+const STELREGELS = [
+  { nr:1, gouden:true,  regel:"Een meter kan maar in één fase tegelijk zitten",                                                       afwijking:"Timestamps overlappen of ontbreken — signaal van een procesfout",                                   logica:"BEGIN_TIMESTAMP van fase N+1 ligt vóór EIND_TIMESTAMP van fase N voor hetzelfde SERIAL_NUMBER" },
+  { nr:2, gouden:true,  regel:"Een P1-meter is gekoppeld aan maximaal één klant-ID tegelijk",                                         afwijking:"Een P1-meter gekoppeld aan meerdere klant-IDs wijst op een fout in het ontkoppelproces",             logica:"COUNT(ZONNEPLAN_ID) per SERIAL_NUMBER in MAIN_EVENT = 'ACTIEF' > 1" },
+  { nr:3, gouden:false, regel:"Een klant met actief energie- of batterijcontract heeft altijd een actieve P1-meter gekoppeld",         afwijking:"Een klant zonder meter is een afwijking die gesignaleerd moet worden",                              logica:"ZONNEPLAN_ID met actief contract maar geen MAIN_EVENT = 'ACTIEF' rij" },
+  { nr:4, gouden:false, regel:"Een klant zonder actief contract heeft geen actieve P1-meter gekoppeld",                               afwijking:"Een meter staat nog als actief geregistreerd terwijl het contract al is verlopen",                  logica:"MAIN_EVENT = 'ACTIEF' terwijl CONTRACT_END_DATE in het verleden ligt" },
+  { nr:5, gouden:false, regel:"Een verlopen contract is de directe trigger voor het retourproces",                                    afwijking:"end_contract aanwezig maar retourenvelop nog niet verstuurd = retour-trigger gemist, actie vereist", logica:"end_contract aanwezig + return_envelope_sent_at null = retourproces niet gestart" },
+  { nr:6, gouden:false, regel:"Eindtimestamp activatie = MAX(first_online_at, check_in_at)",                                          afwijking:"Beide volgorden zijn geldig — gebruik altijd de laatste van de twee",                               logica:"EIND_TIMESTAMP activatie = MAX(first_online_at, check_in_at)" },
+];
+
+// ─── STIJLEN ──────────────────────────────────────────────────────────────────
+const thS = {
+  textAlign:"left", padding:"8px 10px", background:"#f8fafc", fontSize:10,
+  textTransform:"uppercase", letterSpacing:"0.05em", color:"#64748b",
+  borderBottom:"1px solid #e2e8f0", fontWeight:600, whiteSpace:"nowrap",
+};
+const tdBase = { padding:"8px 10px", borderBottom:"1px solid #f1f5f9", fontSize:11, color:"#1a1a1a", verticalAlign:"top", lineHeight:1.6 };
+
+function Tag({ children }) {
+  return <code style={{ background:"#f1f5f9", color:"#0f172a", borderRadius:5, padding:"1px 6px", fontSize:10, fontFamily:"monospace" }}>{children}</code>;
+}
+function Pill({ bg, txt, border, children }) {
+  return (
+    <span style={{ background:bg, color:txt, border:`1px solid ${border||bg}`, borderRadius:20, padding:"2px 9px", fontSize:10, fontWeight:700, whiteSpace:"nowrap", display:"inline-block" }}>
+      {children}
+    </span>
+  );
+}
+
+// Subevent-label: inspring als nr bevat een punt
+function SubLabel({ nr, sub }) {
+  const isChild = nr && nr.includes(".");
+  return (
+    <div style={{ display:"flex", alignItems:"center", gap:6 }}>
+      {isChild && <span style={{ display:"inline-block", width:12, height:1, background:"#cbd5e1", flexShrink:0, marginLeft:4 }} />}
+      <span style={{ color:"#94a3b8", fontSize:10, fontWeight:600, flexShrink:0, minWidth:24 }}>{nr}</span>
+      <span style={{ fontFamily:"monospace", fontWeight:600, color:"#0f172a", fontSize:11 }}>{sub}</span>
+    </div>
+  );
+}
+
+// ─── DASHBOARD DATA ───────────────────────────────────────────────────────────
+// Getallen zijn op dagbasis, tenzij anders aangegeven. Alles illustratief.
+function App() {
+  const [tab, setTab] = useState("voorbeeld");
+  const [openFase, setOpenFase] = useState(null);
+
+  const kleurMap = {};
+  MODEL.forEach(m => { kleurMap[m.main] = m.kleur; });
+
+  const tabSt = (active) => ({
+    fontSize:12, fontWeight: active ? 700 : 400, padding:"7px 16px",
+    borderRadius:"8px 8px 0 0", border:"1px solid #e2e8f0",
+    borderBottom: active ? "1px solid #fff" : "1px solid #e2e8f0",
+    background: active ? "#fff" : "#f0f2f5", cursor:"pointer",
+    color: active ? "#16a34a" : "#64748b",
+  });
+
+  return (
+    <div style={{ fontFamily:"-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif", background:"#f1f5f9", minHeight:"100vh" }}>
+
+      {/* Header */}
+      <div style={{ background:"#fff", borderBottom:"1px solid #e2e8f0", padding:"12px 22px" }}>
+        <div style={{ fontSize:18, fontWeight:700, color:"#16a34a" }}>zonneplan<sup style={{fontSize:9}}>®</sup></div>
+        <div style={{ fontSize:11, color:"#94a3b8", marginTop:1 }}>P1 eventtabel — v6</div>
+      </div>
+
+      {/* Tabs */}
+      <div style={{ padding:"16px 22px 0" }}>
+        <div style={{ display:"flex", gap:4, flexWrap:"wrap" }}>
+          {[
+            ["voorbeeld","Voorbeeld tijdlijn"],
+            ["model","Datamodel & events"],
+            ["logica","Dashboardlogica per stap"],
+            ["kolommen","Kolomdefinities"],
+            ["stelregels","Stelregels"],
+          ].map(([id,lbl]) => (
+            <button key={id} style={tabSt(tab===id)} onClick={() => setTab(id)}>{lbl}</button>
+          ))}
+        </div>
+      </div>
+
+      {/* Panel */}
+      <div style={{ background:"#fff", border:"1px solid #e2e8f0", borderRadius:"0 10px 10px 10px", margin:"0 22px 24px", padding:18 }}>
+
+        {/* ── DASHBOARD ── */}
+
+        {/* ── VOORBEELD ── */}
+        {tab === "voorbeeld" && (
+          <div>
+            <div style={{ fontSize:13, fontWeight:700, color:"#0f172a", marginBottom:4 }}>
+              Voorbeeld tijdlijn — één meter van productie tot retour verwerkt
+            </div>
+            <div style={{ fontSize:12, color:"#64748b", marginBottom:16 }}>
+              Serienummer <code style={{ background:"#f1f5f9", borderRadius:5, padding:"1px 7px", fontFamily:"monospace", fontSize:12 }}>ZP-PLY38MKV7</code> — happy flow met retour en positief testresultaat (terug naar voorraad).
+            </div>
+            <div style={{ overflowX:"auto" }}>
+              <table style={{ width:"100%", borderCollapse:"collapse" }}>
+                <thead>
+                  <tr>{["#","SERIAL_NUMBER","MAIN_EVENT","SUB_EVENT","TIMESTAMP","LOCATION"].map(h => <th key={h} style={thS}>{h}</th>)}</tr>
+                </thead>
+                <tbody>
+                  {VOORBEELD_ROWS.map((r, i) => {
+                    const k = kleurMap[r.main] || "#888";
+                    const isNieuw = i > 0 && VOORBEELD_ROWS[i-1].main !== r.main;
+                    return (
+                      <tr key={i} style={{ background: isNieuw ? "#fafafa" : "#fff", borderTop: isNieuw ? `2px solid ${k}33` : "none" }}>
+                        <td style={{ ...tdBase, color:"#94a3b8", width:32, textAlign:"center", verticalAlign:"middle" }}>{i+1}</td>
+                        <td style={{ ...tdBase, fontFamily:"monospace", fontWeight:600, fontSize:11, verticalAlign:"middle" }}>ZP-PLY38MKV7</td>
+                        <td style={{ ...tdBase, verticalAlign:"middle" }}>
+                          <span style={{ background:`${k}18`, color:k, border:`1px solid ${k}33`, borderRadius:20, padding:"2px 9px", fontSize:10, fontWeight:700, whiteSpace:"nowrap" }}>{r.main}</span>
+                        </td>
+                        <td style={{ ...tdBase, fontFamily:"monospace", fontSize:10, color:"#475569", verticalAlign:"middle" }}>{r.sub}</td>
+                        <td style={{ ...tdBase, color:"#64748b", whiteSpace:"nowrap", verticalAlign:"middle" }}>{r.ts}</td>
+                        <td style={{ ...tdBase, color:"#64748b", verticalAlign:"middle" }}>{r.loc}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {/* ── DATAMODEL ── */}
+        {tab === "model" && (
+          <div>
+            <div style={{ fontSize:13, fontWeight:700, color:"#0f172a", marginBottom:4 }}>Eventtabel — ideale structuur per processtap</div>
+            <div style={{ fontSize:12, color:"#64748b", marginBottom:8 }}>Elke rij is één gebeurtenis per meter. Begin- en eindtimestamp zijn de ideale datapunten.</div>
+            <div style={{ display:"flex", gap:14, marginBottom:14, flexWrap:"wrap", alignItems:"center" }}>
+              <span style={{ fontSize:11, color:"#64748b" }}>Beschikbaarheid timestamp:</span>
+              {[["#16a34a","Beschikbaar"],["#f59e0b","Beschikbaar (indirect)"],["#ef4444","Niet beschikbaar"]].map(([c,l]) => (
+                <span key={l} style={{ display:"flex", alignItems:"center", gap:5, fontSize:11, color:"#475569" }}>
+                  <span style={{ width:8, height:8, borderRadius:"50%", background:c, display:"inline-block" }} />
+                  {l}
+                </span>
+              ))}
+            </div>
+            {MODEL.map(m => {
+              const isOpen = openFase === m.main;
+              return (
+                <div key={m.main} style={{ marginBottom:8, borderRadius:10, border:"1px solid #e2e8f0", overflow:"hidden" }}>
+                  <div
+                    onClick={() => setOpenFase(isOpen ? null : m.main)}
+                    style={{ padding:"10px 14px", background:`${m.kleur}10`, borderBottom: isOpen ? "1px solid #e2e8f0" : "none", display:"flex", alignItems:"center", justifyContent:"space-between", cursor:"pointer" }}
+                  >
+                    <div style={{ display:"flex", alignItems:"center", gap:10, flexWrap:"wrap" }}>
+                      <div style={{ width:9, height:9, borderRadius:"50%", background:m.kleur, flexShrink:0 }} />
+                      <span style={{ fontSize:13, fontWeight:700, color:m.kleur, fontFamily:"monospace" }}>{m.main}</span>
+                      <span style={{ fontSize:11, color:"#94a3b8" }}>{m.locs}</span>
+                    </div>
+                    <span style={{ fontSize:11, color:"#94a3b8", flexShrink:0 }}>{isOpen ? "▲ inklappen" : "▼ uitklappen"}</span>
+                  </div>
+                  {isOpen && (
+                    <div style={{ overflowX:"auto" }}>
+                      <table style={{ width:"100%", borderCollapse:"collapse" }}>
+                        <thead>
+                          <tr>
+                            {["Processtap (SUB_EVENT)","EVENT_TYPE","Begintimestamp","Eindtimestamp"].map((h, hi) => <th key={h} style={{ ...thS, width: hi >= 2 ? "22%" : "auto" }}>{h}</th>)}
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {m.subs.map((s, i) => {
+                            const pc = s.pad ? PAD_CFG[s.pad] : null;
+                            const tc = TYPE_CFG[s.type] || {};
+                            const isChild = s.nr && s.nr.includes(".");
+                            const rowBg = pc ? pc.bg : i % 2 === 0 ? "#fff" : "#fafafa";
+                            const rowBorderLeft = pc ? `3px solid ${pc.border}` : isChild ? "3px solid #e2e8f0" : "3px solid transparent";
+                            return (
+                              <tr key={i} style={{ background:rowBg, borderLeft:rowBorderLeft }}>
+                                <td style={{ ...tdBase, paddingLeft: isChild ? 24 : 10 }}>
+                                  <SubLabel nr={s.nr} sub={s.sub} />
+                                </td>
+                                <td style={tdBase}><Pill bg={tc.bg} txt={tc.txt}>{s.type}</Pill></td>
+                                {s.moment ? (
+                                  <>
+                                    <td style={tdBase}><TagWithDot ts={s.moment} /></td>
+                                    <td style={{ ...tdBase, color:"#94a3b8" }}>—</td>
+                                  </>
+                                ) : (
+                                  <>
+                                    <td style={tdBase}><TagWithDot ts={s.begin} /></td>
+                                    <td style={tdBase}><TagWithDot ts={s.eind} /></td>
+                                  </>
+                                )}
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {/* ── LOGICA ── */}
+        {tab === "logica" && (
+          <div>
+            <div style={{ fontSize:13, fontWeight:700, color:"#0f172a", marginBottom:4 }}>Dashboardlogica per processtap</div>
+            <div style={{ fontSize:12, color:"#64748b", marginBottom:16 }}>De aanwezigheid of afwezigheid van een timestamp bepaalt de status in het dashboard.</div>
+            {MODEL.map(m => (
+              <div key={m.main} style={{ marginBottom:16 }}>
+                <div style={{ display:"flex", alignItems:"center", gap:8, marginBottom:8 }}>
+                  <div style={{ width:8, height:8, borderRadius:"50%", background:m.kleur }} />
+                  <span style={{ fontSize:12, fontWeight:700, color:m.kleur, fontFamily:"monospace" }}>{m.main}</span>
+                </div>
+                <div style={{ display:"flex", flexDirection:"column", gap:5 }}>
+                  {m.subs.map((s, i) => {
+                    const isChild = s.nr && s.nr.includes(".");
+                    const pc = s.pad ? PAD_CFG[s.pad] : null;
+                    return (
+                      <div key={i} style={{
+                        background: pc ? pc.bg : "#f8fafc",
+                        borderRadius:9, border:"1px solid #e2e8f0",
+                        padding:"9px 13px",
+                        borderLeft: pc ? `3px solid ${pc.border}` : `3px solid ${m.kleur}`,
+                        marginLeft: isChild ? 20 : 0,
+                      }}>
+                        <div style={{ display:"flex", alignItems:"center", gap:6, marginBottom:5 }}>
+                          <span style={{ color:"#94a3b8", fontSize:10, fontWeight:600, minWidth:22 }}>{s.nr}</span>
+                          <span style={{ fontSize:11, fontWeight:700, color:"#0f172a", fontFamily:"monospace" }}>{s.sub}</span>
+                        </div>
+                        <div style={{ display:"flex", flexWrap:"wrap", gap:"4px 8px", marginBottom:5 }}>
+                          {s.moment ? (
+                            <span style={{ fontSize:10, color:"#64748b" }}>Moment: <Tag>{s.moment}</Tag></span>
+                          ) : (
+                            <>
+                              <span style={{ fontSize:10, color:"#64748b" }}>Begin: <Tag>{s.begin}</Tag></span>
+                              <span style={{ fontSize:10, color:"#64748b" }}>Eind: {s.eind ? <Tag>{s.eind}</Tag> : <span style={{ color:"#94a3b8" }}>—</span>}</span>
+                            </>
+                          )}
+                        </div>
+                        {LOGICA[s.sub] && (
+                          <div style={{ fontSize:11, color:"#475569", lineHeight:1.8 }}>
+                            {LOGICA[s.sub].split("\n").map((line, li) => (
+                              <div key={li} style={{ display:"flex", gap:6, alignItems:"flex-start" }}>
+                                <span style={{ color:"#94a3b8", flexShrink:0 }}>→</span>
+                                <span>{line.trim()}</span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* ── KOLOMMEN ── */}
+        {tab === "kolommen" && (
+          <div>
+            <div style={{ fontSize:13, fontWeight:700, color:"#0f172a", marginBottom:16 }}>Kolomdefinities — P1_EVENTS tabel</div>
+            <div style={{ overflowX:"auto" }}>
+              <table style={{ width:"100%", borderCollapse:"collapse" }}>
+                <thead>
+                  <tr>{["Kolom","Type","Verplicht","Beschrijving","Voorbeeld"].map(h => <th key={h} style={thS}>{h}</th>)}</tr>
+                </thead>
+                <tbody>
+                  {[
+                    ["SERIAL_NUMBER",      "VARCHAR(20)",     "Ja",  "Uniek hardware-ID van de P1-meter",                                       "ZP-PLY38MKV7"],
+                    ["ZONNEPLAN_ID",       "BIGINT",          "Ja",  "Klant-ID in Zonneplan CRM",                                               "30128844"],
+                    ["MAIN_EVENT",         "VARCHAR(50)",     "Ja",  "Hoofdfase in de supply chain (8 waarden)",                                "VERZENDING"],
+                    ["SUB_EVENT",          "VARCHAR(80)",     "Ja",  "Specifieke processtap binnen de hoofdfase",                               "ONDERWEG_NAAR_KLANT"],
+                    ["EVENT_TYPE",         "VARCHAR(25)",     "Ja",  "FYSIEK / ADMINISTRATIEF / INFORMATIE_TRIGGER",                            "FYSIEK"],
+                    ["BEGIN_TIMESTAMP",    "TIMESTAMP (UTC)", "Ja",  "Moment waarop meter de stap inkomt",                                      "fulfilled_at"],
+                    ["EIND_TIMESTAMP",     "TIMESTAMP (UTC)", "Nee", "Moment waarop meter de stap verlaat — null = meter zit nog in deze stap", "MAX(first_online_at, check_in_at)"],
+                    ["LOCATION",           "VARCHAR(100)",    "Ja",  "Fysieke locatie op moment van event",                                     "Klant thuis"],
+                    ["SOURCE_SYSTEM",      "VARCHAR(60)",     "Ja",  "Bronsysteem dat het event aanlevert",                                     "PARCEL_SHIPMENTS"],
+                    ["RAW_TIMESTAMP_NAME", "VARCHAR(60)",     "Nee", "Naam van de originele timestamp in het bronsysteem",                      "fulfilled_at"],
+                  ].map((r, i) => (
+                    <tr key={i} style={{ background: i % 2 === 0 ? "#fff" : "#fafafa" }}>
+                      <td style={{ ...tdBase, fontFamily:"monospace", fontWeight:600, color:"#0f172a" }}>{r[0]}</td>
+                      <td style={{ ...tdBase, fontFamily:"monospace", color:"#7c3aed" }}>{r[1]}</td>
+                      <td style={tdBase}><Pill bg={r[2]==="Ja"?"#f0fdf4":"#f8fafc"} txt={r[2]==="Ja"?"#166534":"#64748b"} border={r[2]==="Ja"?"#86efac":"#e2e8f0"}>{r[2]}</Pill></td>
+                      <td style={{ ...tdBase, color:"#475569" }}>{r[3]}</td>
+                      <td style={{ ...tdBase, fontFamily:"monospace", fontSize:10, color:"#64748b" }}>{r[4]}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {/* ── STELREGELS ── */}
+        {tab === "stelregels" && (
+          <div>
+            <div style={{ fontSize:13, fontWeight:700, color:"#0f172a", marginBottom:4 }}>Stelregels / Basisprincipes</div>
+            <div style={{ fontSize:12, color:"#64748b", marginBottom:16, lineHeight:1.7 }}>
+              Basisaannames waaraan de data logischerwijs moet voldoen. Het dashboard signaleert actief wanneer een stelregel wordt geschonden.
+            </div>
+            <div style={{ fontSize:11, fontWeight:700, textTransform:"uppercase", letterSpacing:"0.07em", color:"#b45309", marginBottom:8 }}>Gouden regels — geen interpretatie mogelijk</div>
+            <div style={{ display:"flex", flexDirection:"column", gap:10, marginBottom:20 }}>
+              {STELREGELS.filter(r => r.gouden).map(r => (
+                <div key={r.nr} style={{ background:"#fff", borderRadius:10, border:"2px solid #fcd34d", overflow:"hidden" }}>
+                  <div style={{ display:"flex", alignItems:"flex-start" }}>
+                    <div style={{ width:44, flexShrink:0, background:"#fffbeb", borderRight:"1px solid #fde047", display:"flex", alignItems:"center", justifyContent:"center", fontSize:16, fontWeight:700, color:"#b45309", alignSelf:"stretch" }}>{r.nr}</div>
+                    <div style={{ flex:1, padding:"12px 16px" }}>
+                      <div style={{ fontSize:13, fontWeight:700, color:"#0f172a", marginBottom:8 }}>{r.regel}</div>
+                      <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:10 }}>
+                        <div style={{ background:"#fff5f5", borderRadius:8, padding:"8px 11px", borderLeft:"2px solid #fca5a5" }}>
+                          <div style={{ fontSize:10, fontWeight:600, textTransform:"uppercase", letterSpacing:"0.05em", color:"#b91c1c", marginBottom:3 }}>Afwijking betekent</div>
+                          <div style={{ fontSize:11, color:"#475569", lineHeight:1.6 }}>{r.afwijking}</div>
+                        </div>
+                        <div style={{ background:"#f8fafc", borderRadius:8, padding:"8px 11px", borderLeft:"2px solid #94a3b8" }}>
+                          <div style={{ fontSize:10, fontWeight:600, textTransform:"uppercase", letterSpacing:"0.05em", color:"#64748b", marginBottom:3 }}>Dashboardlogica</div>
+                          <div style={{ fontSize:11, color:"#475569", lineHeight:1.6, fontFamily:"monospace" }}>{r.logica}</div>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+            <div style={{ fontSize:11, fontWeight:700, textTransform:"uppercase", letterSpacing:"0.07em", color:"#64748b", marginBottom:8 }}>Overige stelregels</div>
+            <div style={{ display:"flex", flexDirection:"column", gap:10 }}>
+              {STELREGELS.filter(r => !r.gouden).map(r => (
+                <div key={r.nr} style={{ background:"#fff", borderRadius:10, border:"1px solid #e2e8f0", overflow:"hidden" }}>
+                  <div style={{ display:"flex", alignItems:"flex-start" }}>
+                    <div style={{ width:44, flexShrink:0, background:"#f8fafc", borderRight:"1px solid #e2e8f0", display:"flex", alignItems:"center", justifyContent:"center", fontSize:16, fontWeight:700, color:"#94a3b8", alignSelf:"stretch" }}>{r.nr}</div>
+                    <div style={{ flex:1, padding:"12px 16px" }}>
+                      <div style={{ fontSize:13, fontWeight:700, color:"#0f172a", marginBottom:8 }}>{r.regel}</div>
+                      <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:10 }}>
+                        <div style={{ background:"#fff5f5", borderRadius:8, padding:"8px 11px", borderLeft:"2px solid #fca5a5" }}>
+                          <div style={{ fontSize:10, fontWeight:600, textTransform:"uppercase", letterSpacing:"0.05em", color:"#b91c1c", marginBottom:3 }}>Afwijking betekent</div>
+                          <div style={{ fontSize:11, color:"#475569", lineHeight:1.6 }}>{r.afwijking}</div>
+                        </div>
+                        <div style={{ background:"#f8fafc", borderRadius:8, padding:"8px 11px", borderLeft:"2px solid #94a3b8" }}>
+                          <div style={{ fontSize:10, fontWeight:600, textTransform:"uppercase", letterSpacing:"0.05em", color:"#64748b", marginBottom:3 }}>Dashboardlogica</div>
+                          <div style={{ fontSize:11, color:"#475569", lineHeight:1.6, fontFamily:"monospace" }}>{r.logica}</div>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+            <div style={{ marginTop:14, background:"#eff6ff", border:"1px solid #bfdbfe", borderRadius:10, padding:"11px 15px", fontSize:12, color:"#1d4ed8", lineHeight:1.7 }}>
+              <strong>Toelichting:</strong> stelregels zijn vaste afspraken over hoe de data er logisch uit moet zien. Een schending is geen foutmelding, maar een aanwijzing dat er iets mis is in het proces.
+            </div>
+          </div>
+        )}
+
+      </div>
+    </div>
+  );
+}
+
+
+const root = ReactDOM.createRoot(document.getElementById('root'));
+root.render(<App />);
+</script>
+</body>
+</html>
